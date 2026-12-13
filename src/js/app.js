@@ -6,6 +6,74 @@ if (navigator.storage && navigator.storage.persist) {
   navigator.storage.persist().catch(() => {});
 }
 
+// Tangkap event instalasi PWA bawaan browser
+let deferredInstallPrompt = null;
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  if (state && state.screen === 'pengaturan') {
+    renderApp(false);
+  }
+});
+
+window.addEventListener('appinstalled', () => {
+  deferredInstallPrompt = null;
+  showToast('TUGANTARA berhasil dipasang ke perangkat!');
+});
+
+// Fitur Native: Haptic Vibration & Web Audio Chime (tanpa file MP3 eksternal)
+function triggerFeedback(type = 'tap') {
+  if (!state.settings.sound) return;
+
+  if (navigator.vibrate) {
+    if (type === 'complete') navigator.vibrate([40, 60, 80]);
+    else if (type === 'alarm') navigator.vibrate([200, 100, 200, 100, 300]);
+    else navigator.vibrate(25);
+  }
+
+  if (type === 'alarm' || type === 'complete') {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(type === 'alarm' ? 880 : 660, ctx.currentTime);
+      gain.gain.setValueAtTime(0.15, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + (type === 'alarm' ? 0.8 : 0.25));
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + (type === 'alarm' ? 0.8 : 0.25));
+    } catch {
+      // Abaikan jika browser membatasi autoplay audio
+    }
+  }
+}
+
+// Fitur Native: Screen Wake Lock agar layar HP tidak mati saat Sesi Fokus berjalan
+let wakeLockSentinel = null;
+async function requestWakeLock() {
+  try {
+    if ('wakeLock' in navigator && !wakeLockSentinel) {
+      wakeLockSentinel = await navigator.wakeLock.request('screen');
+      wakeLockSentinel.addEventListener('release', () => {
+        wakeLockSentinel = null;
+      });
+    }
+  } catch {
+    // Abaikan jika perangkat tidak mendukung
+  }
+}
+
+function releaseWakeLock() {
+  if (wakeLockSentinel) {
+    wakeLockSentinel.release().catch(() => {});
+    wakeLockSentinel = null;
+  }
+}
+
 // Sanitasi karakter HTML agar input simbol (<, >, &, ") tidak merusak layout
 function escapeHTML(str) {
   return String(str ?? '')
@@ -16,7 +84,7 @@ function escapeHTML(str) {
     .replace(/'/g, '&#39;');
 }
 
-// Format tanggal hari ini secara dinamis (contoh: "Sel, 8 Des 2026")
+// Format tanggal hari ini secara dinamis
 function getFormattedToday() {
   const now = new Date();
   const weekday = new Intl.DateTimeFormat('id-ID', { weekday: 'short' }).format(now);
@@ -40,7 +108,7 @@ const defaultTasks = [
     title: 'Wireframe Aplikasi Kampus',
     subject: 'Interaksi Manusia & Komputer',
     taskType: 'Proyek UI/UX',
-    deadlineDate: '2026-12-07',
+    deadlineDate: '2026-12-15',
     deadlineTime: '23:59',
     difficulty: 'Sedang',
     status: 'Aktif',
@@ -55,7 +123,7 @@ const defaultTasks = [
     title: 'Latihan Integral Lipat Tiga',
     subject: 'Kalkulus II',
     taskType: 'Latihan Soal',
-    deadlineDate: '2026-12-09',
+    deadlineDate: '2026-12-16',
     deadlineTime: '23:59',
     difficulty: 'Sulit',
     status: 'Aktif',
@@ -70,7 +138,7 @@ const defaultTasks = [
     title: 'Laporan Praktikum Basis Data',
     subject: 'Basis Data',
     taskType: 'Praktikum',
-    deadlineDate: '2026-12-14',
+    deadlineDate: '2026-12-20',
     deadlineTime: '23:59',
     difficulty: 'Sedang',
     status: 'Aktif',
@@ -85,7 +153,7 @@ const defaultTasks = [
     title: 'Review Paper AI Ethics',
     subject: 'Kecerdasan Buatan',
     taskType: 'Laporan',
-    deadlineDate: '2026-12-05',
+    deadlineDate: '2026-12-10',
     deadlineTime: '20:00',
     difficulty: 'Mudah',
     status: 'Selesai',
@@ -119,6 +187,7 @@ function stopTimer() {
     timerInterval = null;
   }
   state.timerRunning = false;
+  releaseWakeLock();
 }
 
 function persist() {
@@ -200,6 +269,37 @@ function downloadTaskICS(task) {
   a.download = `deadline-${task.title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.ics`;
   a.click();
   URL.revokeObjectURL(url);
+}
+
+// Fitur Native: Web Share API untuk membagikan ringkasan tugas
+async function shareTaskNative(task) {
+  const shareText = [
+    `*TUGAS KULIAH - TUGANTARA*`,
+    `Judul: ${task.title}`,
+    `Mata Kuliah: ${task.subject} (${task.taskType || 'Tugas'})`,
+    `Deadline: ${task.deadlineDate} pukul ${task.deadlineTime} WIB`,
+    `Kesulitan: ${task.difficulty}`,
+    `Catatan: ${task.description}`
+  ].join('\n');
+
+  if (navigator.share) {
+    try {
+      await navigator.share({
+        title: `Tugas: ${task.title}`,
+        text: shareText
+      });
+      return;
+    } catch (err) {
+      if (err.name === 'AbortError') return;
+    }
+  }
+
+  try {
+    await navigator.clipboard.writeText(shareText);
+    showToast('Ringkasan tugas disalin ke clipboard');
+  } catch {
+    showToast('Perangkat tidak mendukung fitur berbagi');
+  }
 }
 
 function renderTaskCard(task) {
@@ -442,7 +542,9 @@ function renderDetailTugas() {
 
       <div class="timer-box">
         <div>
-          <div style="font-size:11px;color:var(--blue);font-weight:600">SESI FOKUS BELAJAR</div>
+          <div style="font-size:11px;color:var(--blue);font-weight:600">
+            SESI FOKUS BELAJAR ${state.timerRunning ? '• LAYAR AKTIF' : ''}
+          </div>
           <div class="timer-time" id="timerDisplay">${formatTimer(state.timerSeconds)}</div>
         </div>
         <div style="display:flex;gap:8px">
@@ -458,9 +560,10 @@ function renderDetailTugas() {
         <div class="detail-row"><span>Status</span><strong>${escapeHTML(task.status)}</strong></div>
       </div>
 
-      <button type="button" class="btn-secondary" id="exportIcsBtn">
-        📅 Simpan Pengingat H-1 ke Kalender HP (.ics)
-      </button>
+      <div class="grid-2">
+        <button type="button" class="btn-secondary" id="exportIcsBtn">Kalender (.ics)</button>
+        <button type="button" class="btn-secondary" id="shareTaskBtn">Bagikan Tugas</button>
+      </div>
 
       <div>
         <div class="section-label">Deskripsi Tugas</div>
@@ -534,9 +637,21 @@ function renderPrioritas() {
 }
 
 function renderPengaturan() {
+  const isStandalone = window.matchMedia('(display-mode: standalone)').matches;
+
   return `
     <div class="screen">
       <h1 class="header-title">Pengaturan</h1>
+
+      ${
+        deferredInstallPrompt && !isStandalone
+          ? `<div class="card" style="border-color:var(--blue);background:#eff6ff">
+              <div style="font-size:14px;font-weight:700;color:var(--navy);margin-bottom:4px">Pasang TUGANTARA di Perangkat</div>
+              <p style="font-size:12px;color:var(--muted);margin-bottom:12px">Akses lebih cepat dari layar utama dan tetap berjalan penuh saat offline.</p>
+              <button type="button" class="btn-primary" id="installPwaBtn">Install Aplikasi ke Layar Utama</button>
+            </div>`
+          : ''
+      }
 
       <div>
         <div class="section-head"><span class="section-label">Profil Mahasiswa</span></div>
@@ -551,10 +666,10 @@ function renderPengaturan() {
       </div>
 
       <div>
-        <div class="section-head"><span class="section-label">Notifikasi</span></div>
+        <div class="section-head"><span class="section-label">Notifikasi & Umpan Balik</span></div>
         <div class="form-group">
           <label class="toggle-row">
-            <span>Suara & Getar</span>
+            <span>Suara & Getar (Haptic)</span>
             <input type="checkbox" ${state.settings.sound ? 'checked' : ''} data-setting="sound" />
           </label>
           <label class="toggle-row">
@@ -582,7 +697,8 @@ function renderPengaturan() {
         <div class="section-head"><span class="section-label">Informasi Aplikasi</span></div>
         <div class="card">
           <div class="detail-row"><span>Aplikasi</span><strong>TUGANTARA PWA</strong></div>
-          <div class="detail-row"><span>Versi</span><strong>v1.2.0</strong></div>
+          <div class="detail-row"><span>Mode Aplikasi</span><strong>${isStandalone ? 'Terpasang (Standalone)' : 'Browser Web'}</strong></div>
+          <div class="detail-row"><span>Versi</span><strong>v1.3.0</strong></div>
         </div>
       </div>
     </div>
@@ -705,6 +821,8 @@ function bindEvents() {
       const firstSub = fd.get('subtaskText')?.trim();
       const isPast = new Date(`${deadlineDate}T${deadlineTime}`) < new Date();
 
+      triggerFeedback('tap');
+
       if (state.editingTaskId) {
         state.tasks = state.tasks.map((t) =>
           t.id === state.editingTaskId
@@ -751,14 +869,27 @@ function bindEvents() {
     exportIcsBtn.addEventListener('click', () => {
       const task = state.tasks.find((t) => t.id === state.selectedTaskId);
       if (task) {
+        triggerFeedback('tap');
         downloadTaskICS(task);
         showToast('File kalender (.ics) diunduh');
       }
     });
   }
 
+  const shareTaskBtn = document.querySelector('#shareTaskBtn');
+  if (shareTaskBtn) {
+    shareTaskBtn.addEventListener('click', () => {
+      const task = state.tasks.find((t) => t.id === state.selectedTaskId);
+      if (task) {
+        triggerFeedback('tap');
+        shareTaskNative(task);
+      }
+    });
+  }
+
   document.querySelectorAll('[data-subtask-idx]').forEach((el) => {
     el.addEventListener('change', () => {
+      triggerFeedback('tap');
       const idx = Number(el.getAttribute('data-subtask-idx'));
       state.tasks = state.tasks.map((t) => {
         if (t.id !== state.selectedTaskId) return t;
@@ -776,6 +907,7 @@ function bindEvents() {
     const handleAddSubtask = () => {
       const val = newSubInput.value.trim();
       if (!val) return;
+      triggerFeedback('tap');
       state.tasks = state.tasks.map((t) =>
         t.id === state.selectedTaskId ? { ...t, subtasks: [...(t.subtasks || []), { text: val, done: false }] } : t
       );
@@ -794,10 +926,12 @@ function bindEvents() {
   const toggleTimerBtn = document.querySelector('#toggleTimerBtn');
   if (toggleTimerBtn) {
     toggleTimerBtn.addEventListener('click', () => {
+      triggerFeedback('tap');
       if (state.timerRunning) {
         stopTimer();
       } else {
         state.timerRunning = true;
+        requestWakeLock();
         timerInterval = setInterval(() => {
           if (state.timerSeconds > 0) {
             state.timerSeconds -= 1;
@@ -805,6 +939,7 @@ function bindEvents() {
             if (disp) disp.textContent = formatTimer(state.timerSeconds);
           } else {
             stopTimer();
+            triggerFeedback('alarm');
             showToast('Sesi fokus 25 menit selesai!');
           }
         }, 1000);
@@ -816,6 +951,7 @@ function bindEvents() {
   const resetTimerBtn = document.querySelector('#resetTimerBtn');
   if (resetTimerBtn) {
     resetTimerBtn.addEventListener('click', () => {
+      triggerFeedback('tap');
       stopTimer();
       state.timerSeconds = 25 * 60;
       renderApp(false);
@@ -825,6 +961,7 @@ function bindEvents() {
   document.querySelectorAll('[data-toggle-id]').forEach((el) => {
     el.addEventListener('click', () => {
       stopTimer();
+      triggerFeedback('complete');
       const id = Number(el.getAttribute('data-toggle-id'));
       state.tasks = state.tasks.map((t) =>
         t.id === id ? { ...t, status: t.status === 'Selesai' ? 'Aktif' : 'Selesai' } : t
@@ -838,6 +975,7 @@ function bindEvents() {
   document.querySelectorAll('[data-delete-id]').forEach((el) => {
     el.addEventListener('click', () => {
       stopTimer();
+      triggerFeedback('tap');
       const id = Number(el.getAttribute('data-delete-id'));
       state.lastDeleted = state.tasks.find((t) => t.id === id);
       state.tasks = state.tasks.filter((t) => t.id !== id);
@@ -858,11 +996,24 @@ function bindEvents() {
     });
   }
 
+  const installPwaBtn = document.querySelector('#installPwaBtn');
+  if (installPwaBtn && deferredInstallPrompt) {
+    installPwaBtn.addEventListener('click', async () => {
+      deferredInstallPrompt.prompt();
+      const { outcome } = await deferredInstallPrompt.userChoice;
+      if (outcome === 'accepted') {
+        deferredInstallPrompt = null;
+      }
+      renderApp(false);
+    });
+  }
+
   document.querySelectorAll('[data-setting]').forEach((el) => {
     el.addEventListener('change', () => {
       const key = el.getAttribute('data-setting');
       state.settings[key] = el.checked;
       persist();
+      if (el.checked) triggerFeedback('tap');
       showToast('Pengaturan disimpan');
     });
   });
