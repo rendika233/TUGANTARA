@@ -28,7 +28,7 @@ Aplikasi ini menggunakan arsitektur **Local-First / Offline-First**, sehingga ma
 | **NIM** | 2305101105 |
 | **Program Studi** | S1 Teknik Informatika — Universitas PGRI Madiun |
 | **Mata Kuliah** | Pemrograman Bergerak |
-| **Tautan Produksi** | [https://tugantara-pwa.vercel.app]([https://tugantara-pwa.vercel.app](https://tugantara-rendika-pwv5.vercel.app)) |
+| **Tautan Produksi** | (https://tugantara-rendika-pwv5.vercel.app) |
 
 ---
 
@@ -54,7 +54,7 @@ Aplikasi ini menggunakan arsitektur **Local-First / Offline-First**, sehingga ma
 
 Anda dapat memasang **TUGANTARA** langsung ke layar utama ponsel sehingga berjalan layar penuh (*standalone*) layaknya aplikasi bawaan:
 
-1. Buka tautan **[https://tugantara-pwa.vercel.app](https://tugantara-pwa.vercel.app)** melalui **Google Chrome** (Android) atau **Safari** (iOS).
+1. Buka tautan **** melalui (https://tugantara-rendika-pwv5.vercel.app) **Google Chrome** (Android) atau **Safari** (iOS).
 2. **Untuk Android:** Ketuk tombol **Install Aplikasi ke Layar Utama** pada menu *Pengaturan* di dalam aplikasi, atau ketuk ikon titik tiga (`⋮`) di pojok kanan atas Chrome $\rightarrow$ pilih **Tambahkan ke layar utama / Instal aplikasi**.
 3. **Untuk iOS (Safari):** Ketuk ikon **Bagikan (*Share*)** di bilah bawah $\rightarrow$ pilih **Tambahkan ke Layar Utama (*Add to Home Screen*)**.
 4. Buka aplikasi melalui ikon **TUGANTARA** yang muncul di layar utama ponsel Anda.
