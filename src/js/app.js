@@ -38,10 +38,12 @@ import {
 } from './utils.js';
 import {
   addFocusSession,
+  clearLocalUserData,
   deleteMeta,
   getAllFocusSessions,
   getAllSubjects,
   getAllTasks,
+  getMeta,
   initializeLocalDB,
   putFocusSessionsBulk,
   putSubject,
@@ -50,6 +52,17 @@ import {
   putTasksBulk,
   setMeta
 } from './db.js';
+import {
+  getCurrentUser,
+  getSyncStatus,
+  initSync,
+  isCloudReady,
+  onSyncStatusChange,
+  signInWithEmail,
+  signOutAccount,
+  signUpWithEmail,
+  syncNow
+} from './sync.js';
 
 const RING_RADIUS = 41;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
@@ -105,6 +118,498 @@ let timerInterval = null;
 let toastTimeout = null;
 let draftSaveTimeout = null;
 let globalListenersAttached = false;
+
+// =========================================================
+// CLOUD SYNC STATE & HELPERS (SUPABASE)
+// =========================================================
+let cloudUser = null;
+let syncStatus = getSyncStatus();
+let syncUIInitialized = false;
+const authFormState = {
+  mode: 'login', // 'login' | 'signup'
+  email: '',
+  password: '',
+  error: '',
+  notice: '',
+  busy: false
+};
+
+function formatSyncTime(iso) {
+  if (!iso) return 'Belum pernah';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return 'Belum pernah';
+  const timeStr = d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+  const isToday = d.toDateString() === new Date().toDateString();
+  if (isToday) return `Hari ini, ${timeStr}`;
+  const dateStr = d.toLocaleDateString('id-ID', { day: 'numeric', month: 'short' });
+  return `${dateStr}, ${timeStr}`;
+}
+
+function getSyncBadgeMeta(status = syncStatus) {
+  switch (status?.state) {
+    case 'synced':
+      return { label: 'Tersinkron', color: 'var(--green)', iconName: 'check' };
+    case 'syncing':
+      return { label: 'Menyinkronkan...', color: 'var(--primary)', iconName: 'rotateCcw' };
+    case 'pending':
+      return { label: 'Menunggu sinkron', color: 'var(--primary)', iconName: 'rotateCcw' };
+    case 'offline':
+      return { label: 'Offline (lokal)', color: 'var(--orange)', iconName: 'wifiOff' };
+    case 'error':
+      return { label: 'Gagal sinkron', color: 'var(--orange)', iconName: 'alert' };
+    case 'unconfigured':
+      return { label: 'Belum dikonfigurasi', color: 'var(--muted)', iconName: 'alert' };
+    default:
+      return { label: 'Mode lokal', color: 'var(--muted)', iconName: 'database' };
+  }
+}
+
+function formatAuthError(err) {
+  const msg = String(err?.message || '').toLowerCase();
+  if (msg.includes('invalid login credentials')) return 'Email atau kata sandi salah.';
+  if (msg.includes('email not confirmed')) return 'Email belum diverifikasi. Cek inbox atau folder spam.';
+  if (msg.includes('already registered') || msg.includes('already been registered')) {
+    return 'Email sudah terdaftar. Silakan pindah ke tab Masuk.';
+  }
+  if (msg.includes('password should be at least')) return 'Kata sandi minimal 6 karakter.';
+  if (msg.includes('invalid email') || msg.includes('unable to validate email')) {
+    return 'Format email tidak valid.';
+  }
+  if (msg.includes('failed to fetch') || msg.includes('network')) {
+    return 'Gagal terhubung ke server. Pastikan perangkat sedang online.';
+  }
+  if (msg.includes('rate limit')) return 'Terlalu banyak percobaan. Tunggu sebentar lalu coba lagi.';
+  return err?.message || 'Autentikasi gagal. Silakan coba lagi.';
+}
+
+function isTypingInCloudAuth() {
+  const activeId = document.activeElement?.id || '';
+  return activeId === 'cloudEmailInput' || activeId === 'cloudPasswordInput';
+}
+
+function isTypingInProtectedInput() {
+  const activeId = document.activeElement?.id || '';
+  return (
+    activeId === 'cloudEmailInput' ||
+    activeId === 'cloudPasswordInput' ||
+    activeId === 'searchInput' ||
+    activeId === 'newSubtaskInput'
+  );
+}
+
+function updateSyncStatusDOM() {
+  const meta = getSyncBadgeMeta();
+  const pendingCount = state.tasks.filter((t) => t.sync_status === 'pending').length;
+
+  const badgeEl = document.getElementById('syncStatusBadge');
+  if (badgeEl) {
+    badgeEl.style.color = meta.color;
+    badgeEl.innerHTML = `${icon(meta.iconName, 14)} ${escapeHTML(meta.label)}`;
+  }
+
+  const msgEl = document.getElementById('syncStatusMessage');
+  if (msgEl) msgEl.textContent = syncStatus.message || meta.label;
+
+  const lastEl = document.getElementById('syncLastSyncText');
+  if (lastEl) lastEl.textContent = formatSyncTime(syncStatus.lastSyncedAt);
+
+  const pendingCardEl = document.getElementById('syncPendingCardText');
+  if (pendingCardEl) {
+    pendingCardEl.textContent =
+      pendingCount > 0 ? `${pendingCount} tugas menunggu sinkron` : 'Semua tugas tersinkron';
+  }
+
+  const statusCloudEl = document.getElementById('statusCloudState');
+  if (statusCloudEl) {
+    statusCloudEl.style.color = meta.color;
+    statusCloudEl.textContent = meta.label;
+  }
+
+  const pendingDetailEl = document.getElementById('syncPendingDetail');
+  if (pendingDetailEl) {
+    pendingDetailEl.textContent = `${pendingCount} tugas siap sinkron`;
+  }
+
+  const syncBtn = document.getElementById('syncNowBtn');
+  if (syncBtn) {
+    const busy = syncStatus.state === 'syncing';
+    syncBtn.disabled = busy;
+    syncBtn.innerHTML = `${icon('rotateCcw', 15)} ${busy ? 'Menyinkronkan...' : 'Sinkronkan Sekarang'}`;
+  }
+}
+
+async function refreshSyncFlags() {
+  try {
+    const [dbTasks, dbSubjects, dbFocus] = await Promise.all([
+      getAllTasks({ includeDeleted: false }),
+      getAllSubjects({ includeDeleted: false }),
+      getAllFocusSessions()
+    ]);
+    const taskMap = new Map(dbTasks.map((t) => [t.id, t.sync_status]));
+    const subjMap = new Map(dbSubjects.map((s) => [s.id, s.sync_status]));
+    const focusMap = new Map(dbFocus.map((f) => [f.id, f.sync_status]));
+
+    state.tasks = state.tasks.map((t) =>
+      taskMap.has(t.id) ? { ...t, sync_status: taskMap.get(t.id) } : t
+    );
+    state.subjects = state.subjects.map((s) =>
+      subjMap.has(s.id) ? { ...s, sync_status: subjMap.get(s.id) } : s
+    );
+    state.focusSessions = state.focusSessions.map((f) =>
+      focusMap.has(f.id) ? { ...f, sync_status: focusMap.get(f.id) } : f
+    );
+    updateSyncStatusDOM();
+  } catch {
+    // Abaikan jika IndexedDB belum siap
+  }
+}
+
+async function reloadStateFromDB() {
+  const [tasks, subjects, focusSessions, settings, profile, customTaskTypes] = await Promise.all([
+    getAllTasks({ includeDeleted: false }),
+    getAllSubjects({ includeDeleted: false }),
+    getAllFocusSessions(),
+    getMeta('settings'),
+    getMeta('profile'),
+    getMeta('customTaskTypes')
+  ]);
+
+  state.tasks = tasks.map(normalizeTask).sort(compareByDeadline);
+  state.subjects = subjects.map((s, i) => normalizeSubject(s, i));
+  state.focusSessions = focusSessions
+    .map(normalizeFocusSession)
+    .sort((a, b) => new Date(b.completedAt) - new Date(a.completedAt));
+  if (settings) state.settings = { ...DEFAULT_SETTINGS, ...settings };
+  if (profile) state.profile = { ...DEFAULT_PROFILE, ...profile };
+  if (Array.isArray(customTaskTypes)) state.customTaskTypes = customTaskTypes;
+
+  applyTheme(state.settings.theme);
+  if (state.screen !== 'tambah' && !isTypingInProtectedInput()) {
+    renderApp(false);
+  } else {
+    updateSyncStatusDOM();
+  }
+}
+
+function setupCloudSync() {
+  if (syncUIInitialized) return;
+  syncUIInitialized = true;
+
+  onSyncStatusChange((next) => {
+    const prevState = syncStatus?.state;
+    syncStatus = next;
+    updateSyncStatusDOM();
+    if (next.state === 'synced' && prevState !== 'synced') {
+      refreshSyncFlags();
+    }
+  });
+
+  initSync({
+    onRemoteData: () => {
+      reloadStateFromDB();
+    },
+    onAuthChange: (user) => {
+      const prevId = cloudUser?.id || null;
+      const nextId = user?.id || null;
+      cloudUser = user || null;
+      if (prevId !== nextId) {
+        authFormState.password = '';
+        authFormState.error = '';
+        authFormState.notice = '';
+        if (state.screen === 'pengaturan') {
+          renderApp(false);
+        }
+      }
+    }
+  }).catch((err) => {
+    console.error('Gagal menginisialisasi cloud sync:', err);
+  });
+}
+
+function renderCloudSyncCard() {
+  const meta = getSyncBadgeMeta();
+  const pendingCount = state.tasks.filter((t) => t.sync_status === 'pending').length;
+
+  if (!isCloudReady()) {
+    return `
+      <div>
+        <div class="section-head"><span class="section-label">${icon('database', 14)} Akun & Cloud Sync</span></div>
+        <div class="card">
+          <div style="font-size:13.5px;font-weight:700;color:var(--navy);margin-bottom:4px">Cloud Belum Dikonfigurasi</div>
+          <p style="font-size:12px;color:var(--muted);line-height:1.5">
+            Aplikasi tetap berjalan penuh dalam mode lokal (IndexedDB). Tambahkan konfigurasi Supabase untuk mengaktifkan sinkronisasi lintas perangkat.
+          </p>
+        </div>
+      </div>
+    `;
+  }
+
+  if (cloudUser) {
+    const email = cloudUser.email || 'Pengguna';
+    const syncing = syncStatus.state === 'syncing';
+    return `
+      <div>
+        <div class="section-head"><span class="section-label">${icon('user', 14)} Akun & Cloud Sync</span></div>
+        <div class="card" style="display:flex;flex-direction:column;gap:12px">
+          <div style="display:flex;align-items:center;gap:12px">
+            <div class="avatar-lg">${escapeHTML(getInitials(email.split('@')[0]))}</div>
+            <div style="flex:1;min-width:0">
+              <div style="font-size:14px;font-weight:800;color:var(--navy);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHTML(email)}</div>
+              <div id="syncStatusBadge" style="display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:700;color:${meta.color};margin-top:2px">
+                ${icon(meta.iconName, 14)} ${escapeHTML(meta.label)}
+              </div>
+            </div>
+          </div>
+
+          <div style="border-top:1px solid rgba(148,163,184,0.2);padding-top:10px;display:flex;flex-direction:column;gap:4px">
+            <div class="detail-row"><span>Status</span><strong id="syncStatusMessage">${escapeHTML(syncStatus.message || meta.label)}</strong></div>
+            <div class="detail-row"><span>Terakhir Sinkron</span><strong id="syncLastSyncText">${escapeHTML(formatSyncTime(syncStatus.lastSyncedAt))}</strong></div>
+            <div class="detail-row"><span>Antrean Lokal</span><strong id="syncPendingCardText">${pendingCount > 0 ? `${pendingCount} tugas menunggu sinkron` : 'Semua tugas tersinkron'}</strong></div>
+          </div>
+
+          <div class="grid-2">
+            <button type="button" class="btn-primary btn-sm" id="syncNowBtn" ${syncing ? 'disabled' : ''}>
+              ${icon('rotateCcw', 15)} ${syncing ? 'Menyinkronkan...' : 'Sinkronkan Sekarang'}
+            </button>
+            <button type="button" class="btn-secondary btn-sm" id="cloudLogoutBtn">Keluar</button>
+          </div>
+
+          <button type="button" class="link-btn" id="cloudLogoutClearBtn" style="align-self:center;font-size:11.5px;color:var(--orange)">
+            Keluar & hapus data lokal di perangkat ini
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  const isSignup = authFormState.mode === 'signup';
+  return `
+    <div>
+      <div class="section-head"><span class="section-label">${icon('user', 14)} Akun & Cloud Sync</span></div>
+      <div class="card" style="display:flex;flex-direction:column;gap:12px">
+        <div style="font-size:12.5px;color:var(--muted);line-height:1.5">
+          Data lokal Anda tetap aman tanpa login. Masuk atau daftar untuk menyinkronkan tugas ke Supabase dan mengaksesnya dari perangkat lain.
+        </div>
+
+        <div style="display:flex;gap:8px">
+          <button type="button" class="pill ${!isSignup ? 'active' : ''}" style="flex:1;justify-content:center" data-auth-mode="login">Masuk</button>
+          <button type="button" class="pill ${isSignup ? 'active' : ''}" style="flex:1;justify-content:center" data-auth-mode="signup">Daftar Akun</button>
+        </div>
+
+        <form id="cloudAuthForm" class="form-group" novalidate>
+          <label class="field-label">
+            Email
+            <input
+              id="cloudEmailInput"
+              class="input-field"
+              type="email"
+              autocomplete="email"
+              placeholder="nama@email.com"
+              value="${escapeHTML(authFormState.email)}"
+            />
+          </label>
+          <label class="field-label">
+            Kata Sandi
+            <input
+              id="cloudPasswordInput"
+              class="input-field"
+              type="password"
+              autocomplete="${isSignup ? 'new-password' : 'current-password'}"
+              placeholder="Minimal 6 karakter"
+              value="${escapeHTML(authFormState.password)}"
+            />
+          </label>
+
+          ${
+            authFormState.error
+              ? `<span class="field-error" style="display:block">${escapeHTML(authFormState.error)}</span>`
+              : ''
+          }
+          ${
+            authFormState.notice
+              ? `<div style="font-size:12px;font-weight:600;color:var(--green);line-height:1.45">${escapeHTML(authFormState.notice)}</div>`
+              : ''
+          }
+
+          <button type="submit" class="btn-primary" id="cloudAuthSubmitBtn" ${authFormState.busy ? 'disabled' : ''}>
+            ${authFormState.busy ? 'Memproses...' : isSignup ? 'Daftar & Hubungkan Cloud' : 'Masuk & Sinkronkan'}
+          </button>
+        </form>
+      </div>
+    </div>
+  `;
+}
+
+function bindCloudSyncEvents() {
+  document.querySelectorAll('[data-auth-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      authFormState.mode = btn.getAttribute('data-auth-mode') || 'login';
+      authFormState.error = '';
+      authFormState.notice = '';
+      renderApp(false);
+    });
+  });
+
+  document.getElementById('cloudEmailInput')?.addEventListener('input', (e) => {
+    authFormState.email = e.target.value;
+  });
+  document.getElementById('cloudPasswordInput')?.addEventListener('input', (e) => {
+    authFormState.password = e.target.value;
+  });
+
+  document.getElementById('cloudAuthForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (authFormState.busy) return;
+
+    const email = authFormState.email.trim();
+    const password = authFormState.password;
+
+    if (!email || !email.includes('@') || !email.includes('.')) {
+      authFormState.error = 'Masukkan alamat email yang valid.';
+      authFormState.notice = '';
+      renderApp(false);
+      return;
+    }
+    if (!password || (authFormState.mode === 'signup' && password.length < 6)) {
+      authFormState.error =
+        authFormState.mode === 'signup'
+          ? 'Kata sandi minimal 6 karakter.'
+          : 'Masukkan kata sandi Anda.';
+      authFormState.notice = '';
+      renderApp(false);
+      return;
+    }
+
+    authFormState.busy = true;
+    authFormState.error = '';
+    authFormState.notice = '';
+    renderApp(false);
+
+    try {
+      if (authFormState.mode === 'signup') {
+        const res = await signUpWithEmail(email, password);
+        authFormState.password = '';
+        if (res.needsEmailConfirmation) {
+          authFormState.mode = 'login';
+          authFormState.notice = 'Akun dibuat! Cek email Anda untuk verifikasi sebelum masuk.';
+        } else {
+          cloudUser = getCurrentUser() || res.user;
+          const displayName =
+            state.profile?.name && state.profile.name !== DEFAULT_PROFILE.name
+              ? state.profile.name
+              : email.split('@')[0];
+          playWelcomeSplash(displayName);
+          showToast('Akun berhasil dibuat & sinkronisasi dimulai!');
+        }
+      } else {
+        const res = await signInWithEmail(email, password);
+        authFormState.password = '';
+        cloudUser = getCurrentUser() || res.user;
+        const displayName =
+          state.profile?.name && state.profile.name !== DEFAULT_PROFILE.name
+            ? state.profile.name
+            : email.split('@')[0];
+        playWelcomeSplash(displayName);
+        showToast('Berhasil masuk! Menyelaraskan data dengan cloud...');
+      }
+    } catch (err) {
+      authFormState.error = formatAuthError(err);
+    } finally {
+      authFormState.busy = false;
+      if (state.screen === 'pengaturan') renderApp(false);
+    }
+  });
+
+  document.getElementById('syncNowBtn')?.addEventListener('click', async () => {
+    if (!navigator.onLine) {
+      showToast('Sedang offline — perubahan tetap aman di penyimpanan lokal');
+      return;
+    }
+    const result = await syncNow();
+    if (result?.ok) {
+      await refreshSyncFlags();
+      showToast('Data berhasil disinkronkan dengan cloud');
+    } else if (result?.reason === 'error') {
+      showToast('Sinkronisasi gagal. Cek koneksi lalu coba lagi.');
+    }
+  });
+
+  document.getElementById('cloudLogoutBtn')?.addEventListener('click', () => {
+    const pendingCount = state.tasks.filter((t) => t.sync_status === 'pending').length;
+    const msg =
+      pendingCount > 0
+        ? `Ada ${pendingCount} tugas yang belum tersinkron. Sesi cloud akan ditutup, tetapi salinan lokal tetap disimpan di perangkat ini.`
+        : 'Sesi cloud akan ditutup. Salinan data lokal tetap tersimpan di perangkat ini agar bisa diakses offline.';
+    openConfirmSheet({
+      title: 'Keluar dari Akun?',
+      message: msg,
+      confirmText: 'Keluar',
+      danger: false,
+      onConfirm: async () => {
+        try {
+          await signOutAccount();
+          cloudUser = null;
+          authFormState.password = '';
+          renderApp(false);
+          showToast('Berhasil keluar. Mode lokal aktif.');
+        } catch (err) {
+          showToast(formatAuthError(err));
+        }
+      }
+    });
+  });
+
+  document.getElementById('cloudLogoutClearBtn')?.addEventListener('click', () => {
+    openConfirmSheet({
+      title: 'Keluar & Hapus Data Lokal?',
+      message:
+        'Semua salinan tugas, mata kuliah, dan riwayat fokus di perangkat ini akan dihapus (data yang sudah tersinkron tetap aman di cloud). Cocok saat berganti akun.',
+      confirmText: 'Keluar & Hapus Lokal',
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await signOutAccount();
+          clearTimerInterval();
+          releaseWakeLock();
+          await clearLocalUserData();
+          const defaultSubjs = createDefaultSubjects();
+          await putSubjectsBulk(defaultSubjs, { silent: true });
+          await setMeta('settings', { ...DEFAULT_SETTINGS, onboardingDone: true }, { silent: true });
+          await setMeta('profile', { ...DEFAULT_PROFILE }, { silent: true });
+
+          cloudUser = null;
+          authFormState.password = '';
+          state.tasks = [];
+          state.subjects = defaultSubjs;
+          state.focusSessions = [];
+          state.customTaskTypes = [];
+          state.settings = { ...DEFAULT_SETTINGS, onboardingDone: true };
+          state.profile = { ...DEFAULT_PROFILE };
+          state.taskDraft = null;
+          state.selectedTaskId = null;
+          state.editingTaskId = null;
+          state.selectedAgendaDate = null;
+          state.filterSubjectId = 'Semua';
+          state.lastDeleted = null;
+          state.timer = {
+            taskId: null,
+            mode: 'focus',
+            durationMin: DEFAULT_SETTINGS.focusMinutes || 25,
+            totalSec: (DEFAULT_SETTINGS.focusMinutes || 25) * 60,
+            remainingSec: (DEFAULT_SETTINGS.focusMinutes || 25) * 60,
+            running: false,
+            endTime: null
+          };
+          applyTheme(state.settings.theme);
+          renderApp(false);
+          showToast('Berhasil keluar dan data lokal dibersihkan');
+        } catch (err) {
+          showToast(formatAuthError(err));
+        }
+      }
+    });
+  });
+}
 
 // =========================================================
 // ROOT HELPERS (Terpisah agar tidak re-render penuh)
@@ -1937,6 +2442,7 @@ function renderPengaturan() {
   const isOnline = navigator.onLine;
   const pendingCount = state.tasks.filter((t) => t.sync_status === 'pending').length;
   const focusStats = getTotalFocusStats();
+  const syncMeta = getSyncBadgeMeta();
 
   return `
     <div class="screen">
@@ -2042,6 +2548,8 @@ function renderPengaturan() {
         </div>
       </div>
 
+      ${renderCloudSyncCard()}
+
       <div>
         <div class="section-head"><span class="section-label">${icon('database', 14)} Data & Cadangan</span></div>
         <div class="form-group">
@@ -2071,7 +2579,11 @@ function renderPengaturan() {
               ${icon(isOnline ? 'wifi' : 'wifiOff', 14)} ${isOnline ? 'Online' : 'Offline'}
             </strong>
           </div>
-          <div class="detail-row"><span>Antrean Cloud</span><strong>${pendingCount} tugas siap sinkron</strong></div>
+          <div class="detail-row">
+            <span>Status Cloud</span>
+            <strong id="statusCloudState" style="color:${syncMeta.color}">${escapeHTML(syncMeta.label)}</strong>
+          </div>
+          <div class="detail-row"><span>Antrean Cloud</span><strong id="syncPendingDetail">${pendingCount} tugas siap sinkron</strong></div>
           <div class="detail-row"><span>Versi</span><strong>v2.0.0</strong></div>
         </div>
       </div>
@@ -2154,7 +2666,9 @@ function attachGlobalListeners() {
 
   // Status koneksi
   const onNetChange = () => {
-    if (isInitialized && state.screen === 'pengaturan') renderApp(false);
+    if (isInitialized && state.screen === 'pengaturan' && !isTypingInCloudAuth()) {
+      renderApp(false);
+    }
   };
   window.addEventListener('online', onNetChange);
   window.addEventListener('offline', onNetChange);
@@ -2225,6 +2739,7 @@ function hydrateFromDB() {
       } catch {}
       renderApp(false);
       hideSplash();
+      setupCloudSync();
     })
     .catch((err) => {
       console.error('Gagal memuat IndexedDB:', err);
@@ -2912,4 +3427,6 @@ function bindScreenEvents() {
       }
     });
   });
+
+  bindCloudSyncEvents();
 }

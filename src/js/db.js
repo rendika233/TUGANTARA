@@ -17,7 +17,45 @@ const STORE_SUBJECTS = 'subjects';
 const STORE_FOCUS = 'focus_sessions';
 const STORE_META = 'meta';
 
+export const SYNCED_META_KEYS = new Set(['settings', 'profile', 'customTaskTypes']);
+
 let dbPromise = null;
+const changeListeners = new Set();
+
+export function onLocalChange(listener) {
+  if (typeof listener !== 'function') return () => {};
+  changeListeners.add(listener);
+  return () => changeListeners.delete(listener);
+}
+
+function notifyLocalChange(storeName, key = null) {
+  changeListeners.forEach((listener) => {
+    try {
+      listener({ storeName, key });
+    } catch {
+      // Jangan sampai error sinkronisasi mengganggu penulisan lokal
+    }
+  });
+}
+
+function prepareEntity(record, { fromSync = false, silent = false } = {}, hasUpdatedAt = true) {
+  if (fromSync) return { ...record };
+
+  const now = new Date().toISOString();
+  if (silent) {
+    return {
+      ...record,
+      ...(hasUpdatedAt ? { updated_at: record.updated_at || now } : {}),
+      sync_status: record.sync_status === 'synced' ? 'synced' : 'pending'
+    };
+  }
+
+  return {
+    ...record,
+    ...(hasUpdatedAt ? { updated_at: now } : {}),
+    sync_status: 'pending'
+  };
+}
 
 function openDB() {
   if (dbPromise) return dbPromise;
@@ -95,25 +133,84 @@ async function writeBulk(storeName, records) {
   });
 }
 
+async function clearStore(storeName) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readwrite');
+    tx.objectStore(storeName).clear();
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
 export async function getAllTasks({ includeDeleted = false } = {}) {
   const list = await readAll(STORE_TASKS);
   return includeDeleted ? list : list.filter((t) => !t.is_deleted);
 }
 
-export const putTask = (task) => writeOne(STORE_TASKS, task);
-export const putTasksBulk = (tasks) => writeBulk(STORE_TASKS, tasks);
+export async function putTask(task, options = {}) {
+  const prepared = prepareEntity(task, options, true);
+  const saved = await writeOne(STORE_TASKS, prepared);
+  if (!options.fromSync && !options.silent) notifyLocalChange(STORE_TASKS, saved.id);
+  return saved;
+}
+
+export async function putTasksBulk(tasks, options = {}) {
+  if (!tasks || !tasks.length) return [];
+  const prepared = tasks.map((task) => prepareEntity(task, options, true));
+  const saved = await writeBulk(STORE_TASKS, prepared);
+  if (!options.fromSync && !options.silent) notifyLocalChange(STORE_TASKS);
+  return saved;
+}
 
 export async function getAllSubjects({ includeDeleted = false } = {}) {
   const list = await readAll(STORE_SUBJECTS);
   return includeDeleted ? list : list.filter((s) => !s.is_deleted);
 }
 
-export const putSubject = (subject) => writeOne(STORE_SUBJECTS, subject);
-export const putSubjectsBulk = (subjects) => writeBulk(STORE_SUBJECTS, subjects);
+export async function putSubject(subject, options = {}) {
+  const prepared = prepareEntity(subject, options, true);
+  const saved = await writeOne(STORE_SUBJECTS, prepared);
+  if (!options.fromSync && !options.silent) notifyLocalChange(STORE_SUBJECTS, saved.id);
+  return saved;
+}
+
+export async function putSubjectsBulk(subjects, options = {}) {
+  if (!subjects || !subjects.length) return [];
+  const prepared = subjects.map((subject) => prepareEntity(subject, options, true));
+  const saved = await writeBulk(STORE_SUBJECTS, prepared);
+  if (!options.fromSync && !options.silent) notifyLocalChange(STORE_SUBJECTS);
+  return saved;
+}
+
+export async function deleteSubjectHard(id) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_SUBJECTS, 'readwrite');
+    tx.objectStore(STORE_SUBJECTS).delete(id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
 
 export const getAllFocusSessions = () => readAll(STORE_FOCUS);
-export const addFocusSession = (session) => writeOne(STORE_FOCUS, session);
-export const putFocusSessionsBulk = (sessions) => writeBulk(STORE_FOCUS, sessions);
+
+export async function addFocusSession(session, options = {}) {
+  const prepared = prepareEntity(session, options, false);
+  const saved = await writeOne(STORE_FOCUS, prepared);
+  if (!options.fromSync && !options.silent) notifyLocalChange(STORE_FOCUS, saved.id);
+  return saved;
+}
+
+export async function putFocusSessionsBulk(sessions, options = {}) {
+  if (!sessions || !sessions.length) return [];
+  const prepared = sessions.map((session) => prepareEntity(session, options, false));
+  const saved = await writeBulk(STORE_FOCUS, prepared);
+  if (!options.fromSync && !options.silent) notifyLocalChange(STORE_FOCUS);
+  return saved;
+}
 
 export async function getMeta(key) {
   const db = await openDB();
@@ -125,7 +222,21 @@ export async function getMeta(key) {
   });
 }
 
-export const setMeta = (key, value) => writeOne(STORE_META, { key, value }).then(() => value);
+export async function setMeta(key, value, options = {}) {
+  const { fromSync = false, silent = false } = options;
+  if (SYNCED_META_KEYS.has(key) && !fromSync && !silent) {
+    await writeBulk(STORE_META, [
+      { key, value },
+      { key: 'meta_updated_at', value: new Date().toISOString() },
+      { key: 'meta_sync_status', value: 'pending' }
+    ]);
+    notifyLocalChange(STORE_META, key);
+    return value;
+  }
+
+  await writeOne(STORE_META, { key, value });
+  return value;
+}
 
 export async function deleteMeta(key) {
   const db = await openDB();
@@ -137,6 +248,28 @@ export async function deleteMeta(key) {
   });
 }
 
+export async function clearLocalUserData() {
+  await Promise.all([
+    clearStore(STORE_TASKS),
+    clearStore(STORE_SUBJECTS),
+    clearStore(STORE_FOCUS)
+  ]);
+
+  const keysToClear = [
+    'settings',
+    'profile',
+    'customTaskTypes',
+    'active_timer',
+    'task_draft',
+    'meta_updated_at',
+    'meta_sync_status',
+    'last_synced_at',
+    'last_sync_user_id'
+  ];
+
+  await Promise.all(keysToClear.map((k) => deleteMeta(k)));
+}
+
 export async function initializeLocalDB() {
   const upgraded = await getMeta('migrated_v2_schema');
 
@@ -145,7 +278,6 @@ export async function initializeLocalDB() {
     let settings = (await getMeta('settings')) || { ...DEFAULT_SETTINGS };
     let legacyLoaded = false;
 
-    // Jika IndexedDB masih kosong, cek localStorage versi lama
     if (!existingTasks.length) {
       try {
         const rawLegacy = localStorage.getItem(STORAGE_KEY_LEGACY);
@@ -196,9 +328,9 @@ export async function initializeLocalDB() {
       return nt;
     });
 
-    await putSubjectsBulk(newSubjectsToSave);
+    await putSubjectsBulk(newSubjectsToSave, { silent: true });
     if (normalizedTasks.length) {
-      await putTasksBulk(normalizedTasks);
+      await putTasksBulk(normalizedTasks, { silent: true });
     }
 
     const hasExistingData = normalizedTasks.some((t) => !t.is_deleted) || legacyLoaded;
@@ -209,12 +341,12 @@ export async function initializeLocalDB() {
     };
 
     const existingProfile = await getMeta('profile');
-    await setMeta('settings', mergedSettings);
+    await setMeta('settings', mergedSettings, { silent: true });
     if (!existingProfile) {
-      await setMeta('profile', { ...DEFAULT_PROFILE });
+      await setMeta('profile', { ...DEFAULT_PROFILE }, { silent: true });
     }
-    await setMeta('migrated_v2', true);
-    await setMeta('migrated_v2_schema', true);
+    await setMeta('migrated_v2', true, { silent: true });
+    await setMeta('migrated_v2_schema', true, { silent: true });
   }
 
   const [tasks, subjects, focusSessions, settings, profile, customTaskTypes, activeTimer, taskDraft] =
