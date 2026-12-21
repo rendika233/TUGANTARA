@@ -28,7 +28,7 @@ Aplikasi ini menggunakan arsitektur **Local-First / Offline-First**, sehingga ma
 | **NIM** | 2305101105 |
 | **Program Studi** | S1 Teknik Informatika — Universitas PGRI Madiun |
 | **Mata Kuliah** | Pemrograman Bergerak |
-| **Tautan Produksi** | [https://tugantara-pwa.vercel.app](https://tugantara-pwa.vercel.app) |
+| **Tautan Produksi** | [https://tugantara-pwa.vercel.app]([https://tugantara-pwa.vercel.app](https://tugantara-rendika-pwv5.vercel.app)) |
 
 ---
 
